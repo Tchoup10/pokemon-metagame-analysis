@@ -1,0 +1,772 @@
+---
+title: "Analyse du métagame compétitif Pokémon"
+format: pdf
+editor: visual
+---
+
+## Introduction
+
+Au-delà de l'aspect grand public de Pokémon, il existe une scène compétitive très développée avec des tournois internationaux et une communauté d'analyse stratégique active.
+
+**Pokémon Showdown** est un simulateur de combat en ligne gratuit qui permet aux joueurs de s'affronter directement. C'est la plateforme de référence pour la compétition, avec des millions de combats joués chaque mois et un système de classement Elo.
+
+Pour équilibrer la compétition, les Pokémon sont classés par niveau de puissance dans différentes "ligues" appelées **tiers** : OU (OverUsed), Ubers, UU (UnderUsed), RU (RarelyUsed), NU (NeverUsed), et LC (Little Cup).
+
+**Smogon University** est la plus grande communauté d'analyse compétitive Pokémon. Elle définit les règles des tiers, publie des guides stratégiques, et collecte des statistiques mensuelles sur des millions de combats. Ces statistiques incluent les taux d'utilisation, le Viability Ceiling (performance dans les équipes gagnantes), les movesets utilisés, et les synergies d'équipe.
+
+Ce projet a alors pour but de mettre à disposition des fonction permettant d'analyser et de comparer les pokémons entre eux sur l'aspect stratégique et compétitif.
+
+## Configuration
+
+```{r}
+library(tidyverse)
+library(jsonlite)
+library(lubridate)
+```
+
+## Fonctions utilitaires
+
+### Récupération des données Smogon
+
+Cette fonction télécharge les statistiques d'usage depuis l'API Smogon pour une génération, un tier et une période donnés.
+
+```{r}
+fetch_smogon_data <- function(generation, tier, year = NULL, month = NULL, rating = 1500) {
+  
+  if (is.null(year) || is.null(month)) {
+    last_month <- Sys.Date() - 30
+    year <- as.integer(format(last_month, "%Y"))
+    month <- as.integer(format(last_month, "%m"))
+  }
+  
+  date_str <- str_c(year, "-", str_pad(month, width = 2, pad = "0"))
+  tier_full <- str_c("gen", generation, tolower(tier))
+  
+  url <- str_c(
+    "https://www.smogon.com/stats/",
+    date_str,
+    "/chaos/",
+    tier_full,
+    "-",
+    rating,
+    ".json"
+  )
+  
+  data <- read_json(url, simplifyVector = TRUE)
+  return(data)
+}
+```
+
+### Normalisation des noms
+
+Les noms de Pokémon peuvent être écrits de différentes manières. Cette fonction normalise les noms pour faciliter la recherche.
+
+```{r}
+normalize_pokemon_name <- function(name) {
+  tolower(str_replace_all(name, "[^a-zA-Z0-9]", ""))
+}
+```
+
+### Recherche de Pokémon
+
+```{r}
+find_pokemon <- function(data, pokemon_name) {
+  pokemon_normalized <- normalize_pokemon_name(pokemon_name)
+  
+  for (poke_key in names(data$data)) {
+    if (normalize_pokemon_name(poke_key) == pokemon_normalized) {
+      return(list(
+        found = TRUE,
+        name = poke_key,
+        data = data$data[[poke_key]]
+      ))
+    }
+  }
+  
+  return(list(found = FALSE, name = NULL, data = NULL))
+}
+```
+
+### Extraction des données d'un pokémon
+
+```{r}
+extract_pokemon_metrics <- function(pokemon_data, full_data) {
+  
+  vc <- pokemon_data$`Viability Ceiling`
+  viability_ceiling <- if (length(vc) > 0) vc[1] else NA
+  viability_std <- if (length(vc) > 1) vc[2] else NA
+  
+  real_usage <- pokemon_data$usage * 100
+  raw_count <- pokemon_data$`Raw count`
+  
+  total_battles <- sum(map_dbl(full_data$data, ~.x$`Raw count`))
+  raw_usage <- (raw_count / total_battles) * 100
+  
+  all_viability <- map_dbl(full_data$data, function(x) {
+    vc <- x$`Viability Ceiling`
+    if (length(vc) > 0) vc[1] else 0
+  })
+  rank <- sum(all_viability > viability_ceiling, na.rm = TRUE) + 1
+  
+  abilities <- if (!is.null(pokemon_data$Abilities)) {
+    tibble(
+      ability = names(pokemon_data$Abilities),
+      usage = unlist(pokemon_data$Abilities) * 100
+    ) %>% arrange(desc(usage))
+  } else NULL
+  
+  items <- if (!is.null(pokemon_data$Items)) {
+    tibble(
+      item = names(pokemon_data$Items),
+      usage = unlist(pokemon_data$Items) * 100
+    ) %>% arrange(desc(usage))
+  } else NULL
+  
+  moves <- if (!is.null(pokemon_data$Moves)) {
+    tibble(
+      move = names(pokemon_data$Moves),
+      usage = unlist(pokemon_data$Moves) * 100
+    ) %>% arrange(desc(usage))
+  } else NULL
+  
+  teammates <- if (!is.null(pokemon_data$Teammates)) {
+    tibble(
+      teammate = names(pokemon_data$Teammates),
+      synergy = unlist(pokemon_data$Teammates) * 100
+    ) %>% arrange(desc(synergy))
+  } else NULL
+  
+  list(
+    viability_ceiling = viability_ceiling,
+    viability_std = viability_std,
+    real_usage = real_usage,
+    raw_usage = raw_usage,
+    raw_count = raw_count,
+    rank = rank,
+    total_pokemon = length(full_data$data),
+    abilities = abilities,
+    items = items,
+    moves = moves,
+    teammates = teammates
+  )
+}
+```
+
+## Analyse d'un Pokémon spécifique
+
+Cette fonction retourne toutes les statistiques d'un Pokémon pour un tier et une période donnés.
+
+```{r}
+get_pokemon_stats <- function(pokemon_name, generation = 9, tier = "ou", 
+                              year = NULL, month = NULL, rating = 1500) {
+  
+  data <- fetch_smogon_data(generation, tier, year, month, rating)
+  pokemon_result <- find_pokemon(data, pokemon_name)
+  
+  if (!pokemon_result$found) {
+    stop(str_glue("Pokémon '{pokemon_name}' introuvable"))
+  }
+  
+  metrics <- extract_pokemon_metrics(pokemon_result$data, data)
+  
+  result <- list(
+    pokemon = pokemon_result$name,
+    generation = generation,
+    tier = toupper(tier),
+    date = if (!is.null(year) && !is.null(month)) {
+      str_c(year, "-", str_pad(month, width = 2, pad = "0"))
+    } else {
+      format(Sys.Date() - 30, "%Y-%m")
+    },
+    rating = rating,
+    viability_ceiling = metrics$viability_ceiling,
+    viability_std = metrics$viability_std,
+    real_usage = metrics$real_usage,
+    raw_usage = metrics$raw_usage,
+    raw_count = metrics$raw_count,
+    rank = metrics$rank,
+    total_pokemon = metrics$total_pokemon,
+    abilities = metrics$abilities,
+    items = metrics$items,
+    moves = metrics$moves,
+    teammates = metrics$teammates
+  )
+  
+  class(result) <- c("pokemon_stats", "list")
+  return(result)
+}
+```
+
+### Méthode d'affichage
+
+```{r}
+print.pokemon_stats <- function(x, ...) {
+  
+  cat("\n")
+  cat(str_dup("=", 63), "\n")
+  cat("  ", x$pokemon, "\n")
+  cat(str_dup("=", 63), "\n")
+  cat(str_glue("Génération {x$generation} | {x$tier} | {x$date} | Rating: {x$rating}+"), "\n")
+  cat(str_dup("-", 63), "\n\n")
+  
+  cat("PERFORMANCE\n")
+  cat(str_glue("  Viability Ceiling: {round(x$viability_ceiling, 1)} ± {round(x$viability_std, 1)}"), "\n")
+  cat(str_glue("  Classement: #{x$rank} / {x$total_pokemon} Pokémon"), "\n\n")
+  
+  cat("POPULARITÉ\n")
+  cat(str_glue("  Usage réel: {round(x$real_usage, 2)}%"), "\n")
+  cat(str_glue("  Usage brut: {round(x$raw_usage, 2)}%"), "\n")
+  cat(str_glue("  Parties jouées: {format(x$raw_count, big.mark = ' ')}"), "\n\n")
+  
+  if (!is.null(x$abilities)) {
+    cat("TOP ABILITIES\n")
+    for (i in 1:min(3, nrow(x$abilities))) {
+      cat(str_glue("  {i}. {x$abilities$ability[i]} ({round(x$abilities$usage[i], 1)}%)"), "\n")
+    }
+    cat("\n")
+  }
+  
+  if (!is.null(x$items)) {
+    cat("TOP ITEMS\n")
+    for (i in 1:min(5, nrow(x$items))) {
+      cat(str_glue("  {i}. {x$items$item[i]} ({round(x$items$usage[i], 1)}%)"), "\n")
+    }
+    cat("\n")
+  }
+  
+  if (!is.null(x$moves)) {
+    cat("TOP MOVES\n")
+    for (i in 1:min(6, nrow(x$moves))) {
+      cat(str_glue("  {i}. {x$moves$move[i]} ({round(x$moves$usage[i], 1)}%)"), "\n")
+    }
+    cat("\n")
+  }
+  
+  if (!is.null(x$teammates)) {
+    cat("TOP TEAMMATES\n")
+    for (i in 1:min(5, nrow(x$teammates))) {
+      cat(str_glue("  {i}. {x$teammates$teammate[i]} ({round(x$teammates$synergy[i], 1)}%)"), "\n")
+    }
+    cat("\n")
+  }
+  
+  cat(str_dup("=", 63), "\n\n")
+  
+  invisible(x)
+}
+```
+
+## Comparaison de plusieurs Pokémon
+
+```{r}
+compare_pokemon <- function(pokemon_names, generation = 9, tier = "ou",
+                           year = NULL, month = NULL, rating = 1500,
+                           sort_by = "viability") {
+  
+  results <- map_df(pokemon_names, function(poke_name) {
+    tryCatch({
+      stats <- get_pokemon_stats(poke_name, generation, tier, year, month, rating)
+      tibble(
+        pokemon = stats$pokemon,
+        viability_ceiling = stats$viability_ceiling,
+        viability_std = stats$viability_std,
+        real_usage = stats$real_usage,
+        raw_usage = stats$raw_usage,
+        raw_count = stats$raw_count,
+        rank = stats$rank
+      )
+    }, error = function(e) NULL)
+  })
+  
+  results <- switch(sort_by,
+    "viability" = arrange(results, desc(viability_ceiling)),
+    "usage" = arrange(results, desc(real_usage)),
+    "rank" = arrange(results, rank),
+    results
+  )
+  
+  attr(results, "generation") <- generation
+  attr(results, "tier") <- toupper(tier)
+  attr(results, "date") <- if (!is.null(year) && !is.null(month)) {
+    str_c(year, "-", str_pad(month, width = 2, pad = "0"))
+  } else {
+    format(Sys.Date() - 30, "%Y-%m")
+  }
+  attr(results, "sort_by") <- sort_by
+  
+  class(results) <- c("pokemon_comparison", class(results))
+  
+  return(results)
+}
+```
+
+```{r}
+print.pokemon_comparison <- function(x, ...) {
+  
+  gen <- attr(x, "generation")
+  tier <- attr(x, "tier")
+  date <- attr(x, "date")
+  sort_by <- attr(x, "sort_by")
+  
+  cat("\n")
+  cat(str_dup("=", 63), "\n")
+  cat("  COMPARAISON DE POKÉMON\n")
+  cat(str_dup("=", 63), "\n")
+  cat(str_glue("Génération {gen} | {tier} | {date}"), "\n")
+  cat(str_glue("Trié par: {sort_by}"), "\n")
+  cat(str_dup("-", 63), "\n\n")
+  
+  for (i in 1:nrow(x)) {
+    cat(str_glue("{i}. {x$pokemon[i]}"), "\n")
+    cat(str_glue("   Viability: {round(x$viability_ceiling[i], 1)} ± {round(x$viability_std[i], 1)} | Rank: #{x$rank[i]}"), "\n")
+    cat(str_glue("   Usage: {round(x$real_usage[i], 2)}% (réel) / {round(x$raw_usage[i], 2)}% (brut)"), "\n\n")
+  }
+  
+  cat(str_dup("=", 63), "\n\n")
+  
+  invisible(x)
+}
+```
+
+## Top N Pokémon d'un tier
+
+```{r}
+get_top_pokemon <- function(generation = 9, tier = "ou", n = 20,
+                           year = NULL, month = NULL, rating = 1500,
+                           sort_by = "usage") {
+  
+  data <- fetch_smogon_data(generation, tier, year, month, rating)
+  
+  all_pokemon <- map_df(names(data$data), function(poke_name) {
+    metrics <- extract_pokemon_metrics(data$data[[poke_name]], data)
+    tibble(
+      pokemon = poke_name,
+      viability_ceiling = metrics$viability_ceiling,
+      viability_std = metrics$viability_std,
+      real_usage = metrics$real_usage,
+      raw_usage = metrics$raw_usage,
+      raw_count = metrics$raw_count,
+      rank = metrics$rank
+    )
+  })
+  
+  top_n_pokemon <- switch(sort_by,
+    "usage" = arrange(all_pokemon, desc(real_usage)) %>% head(n),
+    "viability" = arrange(all_pokemon, desc(viability_ceiling)) %>% head(n),
+    "raw_count" = arrange(all_pokemon, desc(raw_count)) %>% head(n),
+    arrange(all_pokemon, desc(real_usage)) %>% head(n)
+  )
+  
+  attr(top_n_pokemon, "generation") <- generation
+  attr(top_n_pokemon, "tier") <- toupper(tier)
+  attr(top_n_pokemon, "date") <- if (!is.null(year) && !is.null(month)) {
+    str_c(year, "-", str_pad(month, width = 2, pad = "0"))
+  } else {
+    format(Sys.Date() - 30, "%Y-%m")
+  }
+  attr(top_n_pokemon, "sort_by") <- sort_by
+  attr(top_n_pokemon, "n") <- n
+  attr(top_n_pokemon, "total_pokemon") <- nrow(all_pokemon)
+  
+  class(top_n_pokemon) <- c("top_pokemon", class(top_n_pokemon))
+  
+  return(top_n_pokemon)
+}
+```
+
+```{r}
+print.top_pokemon <- function(x, ...) {
+  
+  gen <- attr(x, "generation")
+  tier <- attr(x, "tier")
+  date <- attr(x, "date")
+  sort_by <- attr(x, "sort_by")
+  n <- attr(x, "n")
+  total <- attr(x, "total_pokemon")
+  
+  cat("\n")
+  cat(str_dup("=", 63), "\n")
+  cat(str_glue("  TOP {n} POKÉMON - {tier} GEN {gen}"), "\n")
+  cat(str_dup("=", 63), "\n")
+  cat(str_glue("Date: {date} | Trié par: {sort_by} | Total: {total} Pokémon"), "\n")
+  cat(str_dup("-", 63), "\n\n")
+  
+  for (i in 1:nrow(x)) {
+    poke_line <- str_glue("{str_pad(i, width = 2)}. {str_pad(x$pokemon[i], width = 25, side = 'right')}")
+    
+    metric_text <- if (sort_by == "usage") {
+      str_glue("  Usage: {format(round(x$real_usage[i], 2), width = 5)}%")
+    } else if (sort_by == "viability") {
+      str_glue("  Viab: {format(round(x$viability_ceiling[i], 1), width = 6)}")
+    } else {
+      str_glue("  Count: {format(x$raw_count[i], big.mark = ' ')}")
+    }
+    
+    cat(str_glue("{poke_line}{metric_text}  (Rank #{x$rank[i]})"), "\n")
+  }
+  
+  cat("\n", str_dup("=", 63), "\n\n")
+  
+  invisible(x)
+}
+```
+
+## Évolution temporelle
+
+Cette fonction permet d'analyser l'évolution d'un Pokémon sur plusieurs mois.
+
+```{r}
+get_pokemon_evolution <- function(pokemon_name, generation = 9, tier = "ou",
+                                 start_year, start_month,
+                                 end_year = NULL, end_month = NULL,
+                                 rating = 1500) {
+  
+  if (is.null(end_year) || is.null(end_month)) {
+    end_year <- as.integer(format(Sys.Date(), "%Y"))
+    end_month <- as.integer(format(Sys.Date(), "%m"))
+  }
+  
+  start_date <- make_date(start_year, start_month, 1)
+  end_date <- make_date(end_year, end_month, 1)
+  
+  if (start_date > end_date) {
+    stop("La date de début doit être avant la date de fin")
+  }
+  
+  dates <- seq(start_date, end_date, by = "month")
+  
+  all_data <- map_df(dates, function(date) {
+    y <- as.integer(format(date, "%Y"))
+    m <- as.integer(format(date, "%m"))
+    
+    result <- tryCatch({
+      data <- fetch_smogon_data(generation, tier, y, m, rating)
+      pokemon_result <- find_pokemon(data, pokemon_name)
+      
+      if (!pokemon_result$found) {
+        tibble(
+          date = date,
+          year = y,
+          month = m,
+          present = FALSE,
+          viability_ceiling = NA_real_,
+          viability_std = NA_real_,
+          real_usage = NA_real_,
+          raw_usage = NA_real_,
+          raw_count = NA_integer_,
+          rank = NA_integer_,
+          total_pokemon = length(data$data)
+        )
+      } else {
+        met <- extract_pokemon_metrics(pokemon_result$data, data)
+        tibble(
+          date = date,
+          year = y,
+          month = m,
+          present = TRUE,
+          viability_ceiling = met$viability_ceiling,
+          viability_std = met$viability_std,
+          real_usage = met$real_usage,
+          raw_usage = met$raw_usage,
+          raw_count = met$raw_count,
+          rank = met$rank,
+          total_pokemon = met$total_pokemon
+        )
+      }
+    }, error = function(e) {
+      tibble(
+        date = date,
+        year = y,
+        month = m,
+        present = NA,
+        viability_ceiling = NA_real_,
+        viability_std = NA_real_,
+        real_usage = NA_real_,
+        raw_usage = NA_real_,
+        raw_count = NA_integer_,
+        rank = NA_integer_,
+        total_pokemon = NA_integer_
+      )
+    })
+    
+    result
+  })
+  
+  attr(all_data, "pokemon") <- pokemon_name
+  attr(all_data, "generation") <- generation
+  attr(all_data, "tier") <- toupper(tier)
+  attr(all_data, "start_date") <- start_date
+  attr(all_data, "end_date") <- end_date
+  attr(all_data, "n_months") <- nrow(all_data)
+  attr(all_data, "n_present") <- sum(all_data$present == TRUE, na.rm = TRUE)
+  
+  class(all_data) <- c("pokemon_evolution", class(all_data))
+  
+  return(all_data)
+}
+```
+
+```{r}
+print.pokemon_evolution <- function(x, ...) {
+  
+  pokemon <- attr(x, "pokemon")
+  gen <- attr(x, "generation")
+  tier <- attr(x, "tier")
+  start <- attr(x, "start_date")
+  end <- attr(x, "end_date")
+  n_months <- attr(x, "n_months")
+  
+  cat("\n")
+  cat(str_dup("=", 63), "\n")
+  cat(str_glue("  ÉVOLUTION TEMPORELLE: {pokemon}"), "\n")
+  cat(str_dup("=", 63), "\n")
+  cat(str_glue("Période: {format(start, '%Y-%m')} à {format(end, '%Y-%m')} ({n_months} mois)"), "\n")
+  cat(str_glue("Génération {gen} | {tier}"), "\n")
+  cat(str_dup("-", 63), "\n\n")
+  
+  present_data <- filter(x, present == TRUE)
+  
+  if (nrow(present_data) == 0) {
+    cat("Pokémon jamais présent dans ce tier sur la période\n\n")
+    return(invisible(x))
+  }
+  
+  cat("STATISTIQUES\n\n")
+  
+  cat("Viability Ceiling:\n")
+  cat(str_glue("  Moyenne: {round(mean(present_data$viability_ceiling, na.rm = TRUE), 1)}"), "\n")
+  cat(str_glue("  Min: {round(min(present_data$viability_ceiling, na.rm = TRUE), 1)} ({format(present_data$date[which.min(present_data$viability_ceiling)], '%Y-%m')})"), "\n")
+  cat(str_glue("  Max: {round(max(present_data$viability_ceiling, na.rm = TRUE), 1)} ({format(present_data$date[which.max(present_data$viability_ceiling)], '%Y-%m')})"), "\n\n")
+  
+  cat("Usage réel:\n")
+  cat(str_glue("  Moyenne: {round(mean(present_data$real_usage, na.rm = TRUE), 2)}%"), "\n")
+  cat(str_glue("  Min: {round(min(present_data$real_usage, na.rm = TRUE), 2)}% ({format(present_data$date[which.min(present_data$real_usage)], '%Y-%m')})"), "\n")
+  cat(str_glue("  Max: {round(max(present_data$real_usage, na.rm = TRUE), 2)}% ({format(present_data$date[which.max(present_data$real_usage)], '%Y-%m')})"), "\n\n")
+  
+  cat("Rang:\n")
+  cat(str_glue("  Meilleur: #{min(present_data$rank, na.rm = TRUE)} ({format(present_data$date[which.min(present_data$rank)], '%Y-%m')})"), "\n")
+  cat(str_glue("  Pire: #{max(present_data$rank, na.rm = TRUE)} ({format(present_data$date[which.max(present_data$rank)], '%Y-%m')})"), "\n\n")
+  
+  if (nrow(present_data) >= 3) {
+    present_data <- mutate(present_data, month_num = row_number())
+    
+    viab_trend <- lm(viability_ceiling ~ month_num, data = present_data)
+    viab_slope <- coef(viab_trend)[2]
+    viab_direction <- if (viab_slope > 0) "Hausse" else if (viab_slope < 0) "Baisse" else "Stable"
+    cat(str_glue("Viability: {viab_direction} ({round(viab_slope, 1)} par mois)"), "\n")
+    
+    usage_trend <- lm(real_usage ~ month_num, data = present_data)
+    usage_slope <- coef(usage_trend)[2]
+    usage_direction <- if (usage_slope > 0) "Hausse" else if (usage_slope < 0) "Baisse" else "Stable"
+    cat(str_glue("Usage: {usage_direction} ({round(usage_slope, 2)}% par mois)"), "\n\n")
+  }
+  
+  cat(str_dup("=", 63), "\n\n")
+  
+  invisible(x)
+}
+```
+
+## Visualisations
+
+```{r}
+plot_pokemon_evolution <- function(evolution_data, metrics = c("viability", "usage"),
+                                  smooth = FALSE) {
+  
+  pokemon <- attr(evolution_data, "pokemon")
+  gen <- attr(evolution_data, "generation")
+  tier <- attr(evolution_data, "tier")
+  
+  plot_data <- filter(evolution_data, present == TRUE)
+  
+  if (nrow(plot_data) == 0) {
+    stop("Aucune donnée à visualiser")
+  }
+  
+  plots <- list()
+  
+  if ("viability" %in% metrics) {
+    p1 <- ggplot(plot_data, aes(x = date, y = viability_ceiling)) +
+      geom_line(color = "steelblue", linewidth = 1.2) +
+      geom_point(color = "steelblue", size = 2.5) +
+      geom_ribbon(
+        aes(ymin = viability_ceiling - viability_std,
+            ymax = viability_ceiling + viability_std),
+        alpha = 0.2,
+        fill = "steelblue"
+      ) +
+      labs(
+        title = str_glue("Évolution de la performance - {pokemon}"),
+        subtitle = str_glue("Gen {gen} {tier}"),
+        x = "Date",
+        y = "Viability Ceiling"
+      ) +
+      theme_minimal()
+    
+    if (smooth) {
+      p1 <- p1 + geom_smooth(method = "loess", se = TRUE, 
+                             color = "orange", linetype = "dashed")
+    }
+    
+    plots$viability <- p1
+  }
+  
+  if ("usage" %in% metrics) {
+    p2 <- ggplot(plot_data, aes(x = date, y = real_usage)) +
+      geom_line(color = "violet", linewidth = 1.2) +
+      geom_point(color = "violet", size = 2.5) +
+      geom_area(alpha = 0.3, fill = "violet") +
+      labs(
+        title = str_glue("Évolution de la popularité - {pokemon}"),
+        subtitle = str_glue("Gen {gen} {tier}"),
+        x = "Date",
+        y = "Usage réel (%)"
+      ) +
+      theme_minimal()
+    
+    if (smooth) {
+      p2 <- p2 + geom_smooth(method = "loess", se = TRUE,
+                            color = "orange", linetype = "dashed")
+    }
+    
+    plots$usage <- p2
+  }
+  
+  if (length(plots) == 1) {
+    return(plots[[1]])
+  } else {
+    return(plots)
+  }
+}
+```
+
+```{r}
+compare_pokemon_evolution <- function(pokemon_names, generation = 9, tier = "ou",
+                                     start_year, start_month,
+                                     end_year = NULL, end_month = NULL,
+                                     rating = 1500, metric = "viability") {
+  
+  all_data <- map_df(pokemon_names, function(poke_name) {
+    evolution <- get_pokemon_evolution(
+      poke_name, generation, tier,
+      start_year, start_month, end_year, end_month,
+      rating
+    )
+    
+    evolution %>%
+      filter(present == TRUE) %>%
+      mutate(pokemon = poke_name) %>%
+      select(pokemon, date, viability_ceiling, real_usage, rank)
+  })
+  
+  if (metric == "viability") {
+    p <- ggplot(all_data, aes(x = date, y = viability_ceiling, 
+                              color = pokemon, group = pokemon)) +
+      geom_line(linewidth = 1.2) +
+      geom_point(size = 2) +
+      labs(
+        title = "Comparaison de performance dans le temps",
+        subtitle = str_glue("Gen {generation} {toupper(tier)}"),
+        x = "Date",
+        y = "Viability Ceiling",
+        color = "Pokémon"
+      ) +
+      theme_minimal()
+  } else if (metric == "usage") {
+    p <- ggplot(all_data, aes(x = date, y = real_usage, 
+                              color = pokemon, group = pokemon)) +
+      geom_line(linewidth = 1.2) +
+      geom_point(size = 2) +
+      labs(
+        title = "Comparaison d'usage dans le temps",
+        subtitle = str_glue("Gen {generation} {toupper(tier)}"),
+        x = "Date",
+        y = "Usage réel (%)",
+        color = "Pokémon"
+      ) +
+      theme_minimal()
+  } else {
+    p <- ggplot(all_data, aes(x = date, y = rank, 
+                              color = pokemon, group = pokemon)) +
+      geom_line(linewidth = 1.2) +
+      geom_point(size = 2) +
+      scale_y_reverse() +
+      labs(
+        title = "Comparaison de classement dans le temps",
+        subtitle = str_glue("Gen {generation} {toupper(tier)}"),
+        x = "Date",
+        y = "Rang (inversé)",
+        color = "Pokémon"
+      ) +
+      theme_minimal()
+  }
+  
+  return(list(data = all_data, plot = p))
+}
+```
+
+## Exemples d'utilisation
+
+### Analyse d'un Pokémon
+
+```{r}
+landorus <- get_pokemon_stats("Landorus-Therian", generation = 9, tier = "ou")
+print(landorus)
+```
+
+### Comparaison de plusieurs Pokémon
+
+```{r}
+comparison <- compare_pokemon(
+  c("Kingambit", "Great Tusk", "Gholdengo"),
+  generation = 9,
+  tier = "ou"
+)
+print(comparison)
+```
+
+### Top 20 du métagame
+
+```{r}
+top20 <- get_top_pokemon(generation = 9, tier = "ou", n = 20)
+print(top20)
+```
+
+### Évolution temporelle
+
+```{r}
+kingambit_evo <- get_pokemon_evolution(
+  "Kingambit",
+  generation = 9,
+  tier = "ou",
+  start_year = 2024,
+  start_month = 1,
+  end_year = 2024,
+  end_month = 11
+)
+
+print(kingambit_evo)
+
+plots <- plot_pokemon_evolution(kingambit_evo, 
+                               metrics = c("viability", "usage"),
+                               smooth = TRUE)
+print(plots$viability)
+print(plots$usage)
+```
+
+### Comparaison d'évolution
+
+```{r}
+comparison <- compare_pokemon_evolution(
+  c("Kingambit", "Great Tusk", "Gholdengo"),
+  generation = 9,
+  tier = "ou",
+  start_year = 2024,
+  start_month = 6,
+  end_year = 2024,
+  end_month = 11,
+  metric = "viability"
+)
+
+print(comparison$plot)
+```
