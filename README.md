@@ -13,3 +13,6 @@ Monthly usage statistics (JSON) from https://www.smogon.com/stats/
 ## Run it
 Requires R, Quarto and the packages `tidyverse`, `jsonlite`, `lubridate`.
 `quarto render pokemon_metagame_analysis.qmd`
+
+## Report
+The full report with examples and plots is in [`output/pokemon_metagame_analysis.pdf`](output/pokemon_metagame_analysis.pdf).
